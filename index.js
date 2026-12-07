@@ -1,8 +1,18 @@
 const express = require("express");
 const admin = require("firebase-admin");
 
-// 1. Inicializa o Firebase com a chave passada via variável de ambiente
-const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+// 1. Parser seguro que extrai o JSON mesmo se houver aspas ou espaços extras
+function carregarCredenciais() {
+  let raw = (process.env.FIREBASE_SERVICE_ACCOUNT || "").trim();
+  const inicio = raw.indexOf("{");
+  const fim = raw.lastIndexOf("}");
+  if (inicio === -1 || fim === -1 || fim <= inicio) {
+    throw new Error("Credencial do Firebase inválida ou vazia na variável FIREBASE_SERVICE_ACCOUNT");
+  }
+  return JSON.parse(raw.substring(inicio, fim + 1));
+}
+
+const serviceAccount = carregarCredenciais();
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount)
@@ -25,24 +35,21 @@ app.get("/", (req, res) => {
 // 2. RECEBE MENSAGENS DO WHATSAPP (ENTRADA)
 // ==========================================
 app.post("/webhook", async (req, res) => {
-  res.sendStatus(200); // Responde 200 rápido para a Evolution
+  res.sendStatus(200);
 
   try {
     const data = req.body?.data;
     if (!data) return;
 
     const key = data.key || {};
-    // Ignora mensagens enviadas pelo próprio número (a menos que queira espelhar)
     if (key.fromMe) return;
 
     const remoteJid = key.remoteJid || "";
-    // Ignora grupos e status do WhatsApp
     if (!remoteJid.endsWith("@s.whatsapp.net")) return;
 
     const telefone = remoteJid.replace("@s.whatsapp.net", "").replace(/\D/g, "");
     if (!telefone) return;
 
-    // Extrai o texto da mensagem
     const msg = data.message || {};
     const texto =
       msg.conversation ||
@@ -56,11 +63,9 @@ app.post("/webhook", async (req, res) => {
 
     const conversaRef = db.collection("conversas").doc(telefone);
     const conversaSnap = await conversaRef.get();
-
     const agora = admin.firestore.FieldValue.serverTimestamp();
 
     if (!conversaSnap.exists) {
-      // Primeira conversa do paciente
       await conversaRef.set({
         nome: nome,
         pacienteId: null,
@@ -69,14 +74,13 @@ app.post("/webhook", async (req, res) => {
         ultimaMensagemEm: agora,
         ultimaDirecao: "entrada",
         naoLidas: 1,
-        modo: "humano", // Futuramente você pode mudar para 'robo'
+        modo: "humano",
         etapa: "novo",
         etiquetas: [],
         criadoEm: agora,
         atualizadoEm: agora
       });
     } else {
-      // Atualiza conversa existente
       await conversaRef.update({
         ultimaMensagem: texto,
         ultimaMensagemEm: agora,
@@ -86,7 +90,6 @@ app.post("/webhook", async (req, res) => {
       });
     }
 
-    // Grava a mensagem na subcoleção de mensagens
     await conversaRef.collection("mensagens").doc(msgId).set({
       direcao: "entrada",
       origem: "paciente",
@@ -120,7 +123,6 @@ db.collection("fila_envio")
         try {
           console.log(`[SAÍDA] Enviando para ${telefone}: ${texto}`);
 
-          // Dispara para a Evolution API
           const response = await fetch(
             `${EVOLUTION_URL}/message/sendText/${EVOLUTION_INSTANCE}`,
             {
@@ -145,13 +147,11 @@ db.collection("fila_envio")
           const zapId = resJson?.key?.id || String(Date.now());
           const agora = admin.firestore.FieldValue.serverTimestamp();
 
-          // 1. Marca como enviada na fila
           await db.collection("fila_envio").doc(docId).update({
             status: "enviada",
             enviadaEm: agora
           });
 
-          // 2. Grava a mensagem na conversa do paciente para aparecer na tela
           const conversaRef = db.collection("conversas").doc(telefone);
           await conversaRef.collection("mensagens").doc(zapId).set({
             direcao: "saida",
@@ -163,7 +163,6 @@ db.collection("fila_envio")
             autorNome: atendenteNome || "Recepção"
           });
 
-          // 3. Atualiza o resumo da conversa
           await conversaRef.update({
             ultimaMensagem: texto,
             ultimaMensagemEm: agora,
@@ -185,6 +184,6 @@ db.collection("fila_envio")
   });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Ponte rodando na porta ${PORT}`);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Ponte rodando na porta ${PORT} em 0.0.0.0`);
 });
