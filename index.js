@@ -1,5 +1,6 @@
 /**
  * kad-bot-bridge - Ponte entre Evolution API e Firebase Firestore (KAD Odontologia)
+ * Inclui: mensagens do celular físico, suporte a @lid e mensagens de grupos (@g.us).
  */
 
 const express = require('express');
@@ -31,11 +32,6 @@ const EVOLUTION_API_URL = (process.env.EVOLUTION_API_URL || '').replace(/\/$/, '
 const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY;
 const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE || 'AtendKAD';
 
-if (!EVOLUTION_API_URL || !EVOLUTION_API_KEY) {
-  console.warn('⚠️ Atenção: EVOLUTION_API_URL ou EVOLUTION_API_KEY não foram definidos.');
-}
-
-// 3. Inicialização do Express
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
@@ -43,17 +39,21 @@ app.get('/', (req, res) => {
   res.json({ status: 'online', service: 'kad-bot-bridge', instance: EVOLUTION_INSTANCE });
 });
 
-// Helper: Extrai número de telefone limpo (55...) tratando @lid e @s.whatsapp.net
-function extrairTelefone(key) {
+// Helper: Extrai identificador da conversa (telefone de paciente ou ID de grupo @g.us)
+function extrairIdConversa(key) {
   if (!key) return null;
   const remote = key.remoteJid || '';
   const alt = key.remoteJidAlt || '';
 
-  // Ignora mensagens de grupos ou status do WhatsApp
-  if (remote.endsWith('@g.us') || remote === 'status@broadcast') {
-    return null;
+  // Ignora apenas status/stories
+  if (remote === 'status@broadcast') return null;
+
+  // Se for grupo, mantém o ID completo do grupo
+  if (remote.endsWith('@g.us')) {
+    return remote;
   }
 
+  // Conversa individual de paciente (trata @lid)
   let alvo = remote;
   if (remote.endsWith('@lid') && alt.endsWith('@s.whatsapp.net')) {
     alvo = alt;
@@ -65,7 +65,6 @@ function extrairTelefone(key) {
   return digitos.length >= 10 ? digitos : null;
 }
 
-// Helper: Extrai o texto da mensagem a partir da estrutura da Evolution
 function extrairTexto(msg) {
   if (!msg) return '';
   return (
@@ -78,7 +77,6 @@ function extrairTexto(msg) {
   ).trim();
 }
 
-// Helper: Identifica o tipo de mensagem
 function extrairTipo(msg) {
   if (!msg) return 'texto';
   if (msg.imageMessage) return 'imagem';
@@ -88,7 +86,7 @@ function extrairTipo(msg) {
   return 'texto';
 }
 
-// 4. Webhook recebido da Evolution API
+// 3. Webhook recebido da Evolution API
 app.post('/webhook', async (req, res) => {
   res.status(200).json({ received: true });
 
@@ -96,7 +94,6 @@ app.post('/webhook', async (req, res) => {
     const body = req.body;
     const event = body.event || body.type;
 
-    // Processa apenas upsert de mensagens
     if (event !== 'messages.upsert' && event !== 'MESSAGES_UPSERT') {
       return;
     }
@@ -105,9 +102,10 @@ app.post('/webhook', async (req, res) => {
     const key = data.key;
     if (!key) return;
 
-    const telefone = extrairTelefone(key);
-    if (!telefone) return;
+    const conversaId = extrairIdConversa(key);
+    if (!conversaId) return;
 
+    const ehGrupo = conversaId.endsWith('@g.us');
     const msg = data.message;
     const texto = extrairTexto(msg);
     const tipo = extrairTipo(msg);
@@ -120,12 +118,11 @@ app.post('/webhook', async (req, res) => {
     if (key.fromMe === true) {
       if (!texto && tipo === 'texto') return;
 
-      console.log(`📱 [Celular/Saída] Mensagem enviada para ${telefone}: "${texto || tipo}"`);
+      console.log(`📱 [Saída/Celular] ${conversaId}: "${texto || tipo}"`);
 
-      // Grava na subcoleção de mensagens da conversa
       await db
         .collection('conversas')
-        .doc(telefone)
+        .doc(conversaId)
         .collection('mensagens')
         .doc(mensagemId)
         .set(
@@ -140,10 +137,9 @@ app.post('/webhook', async (req, res) => {
           { merge: true }
         );
 
-      // Atualiza a conversa na listagem principal
       await db
         .collection('conversas')
-        .doc(telefone)
+        .doc(conversaId)
         .set(
           {
             ultimaMensagem: texto || `[${tipo}]`,
@@ -153,18 +149,17 @@ app.post('/webhook', async (req, res) => {
           { merge: true }
         );
 
-      return; // Encerra aqui para o robô não responder à própria mensagem
+      return;
     }
 
     // ========================================================
-    // CASO B: Mensagem de entrada (enviada pelo paciente)
+    // CASO B: Mensagem recebida (paciente ou membro de grupo)
     // ========================================================
-    console.log(`📩 [Entrada] Mensagem de ${telefone} (${pushName}): "${texto || tipo}"`);
+    console.log(`📩 [Entrada] ${conversaId} (${pushName}): "${texto || tipo}"`);
 
-    // 1. Grava no histórico da conversa
     await db
       .collection('conversas')
-      .doc(telefone)
+      .doc(conversaId)
       .collection('mensagens')
       .doc(mensagemId)
       .set(
@@ -173,14 +168,14 @@ app.post('/webhook', async (req, res) => {
           origem: 'paciente',
           tipo,
           texto: texto || `[${tipo}]`,
+          autorNome: pushName || '',
           enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
           status: 'entregue'
         },
         { merge: true }
       );
 
-    // 2. Atualiza ou cria a conversa
-    const conversaRef = db.collection('conversas').doc(telefone);
+    const conversaRef = db.collection('conversas').doc(conversaId);
     const docConversa = await conversaRef.get();
 
     const dadosAtualizacao = {
@@ -191,28 +186,25 @@ app.post('/webhook', async (req, res) => {
       atualizadoEm: admin.firestore.FieldValue.serverTimestamp()
     };
 
-    if (pushName && (!docConversa.exists || !docConversa.data()?.nome)) {
-      dadosAtualizacao.nome = pushName;
-    }
-
     if (!docConversa.exists) {
-      dadosAtualizacao.modo = 'robo';
+      // Grupos ficam sempre em modo humano para o robô não responder no grupo
+      dadosAtualizacao.modo = ehGrupo ? 'humano' : 'robo';
       dadosAtualizacao.etapa = 'novo';
-      dadosAtualizacao.etiquetas = [];
+      dadosAtualizacao.etiquetas = ehGrupo ? ['Grupo'] : [];
+      dadosAtualizacao.nome = ehGrupo ? 'Grupo WhatsApp' : pushName || conversaId;
       dadosAtualizacao.criadoEm = admin.firestore.FieldValue.serverTimestamp();
-      if (!dadosAtualizacao.nome) dadosAtualizacao.nome = telefone;
     }
 
     await conversaRef.set(dadosAtualizacao, { merge: true });
 
   } catch (err) {
-    console.error('❌ Erro ao processar webhook:', err);
+    console.error('❌ Erro no webhook:', err);
   }
 });
 
-// 5. Escuta da coleção `fila_envio` (disparos originados pelo CRM)
+// 4. Escuta da fila de envio do CRM
 function iniciarFilaEnvio() {
-  console.log('🔄 Iniciando escuta da coleção fila_envio...');
+  console.log('🔄 Escutando fila_envio...');
 
   db.collection('fila_envio')
     .where('status', '==', 'pendente')
@@ -224,16 +216,18 @@ function iniciarFilaEnvio() {
         const dados = doc.data();
         const filaId = doc.id;
 
-        const telefone = (dados.telefone || '').replace(/\D/g, '');
+        // Se for grupo (@g.us), preserva o ID; se for telefone, limpa caracteres
+        const destino = (dados.telefone || '').trim();
+        const numero = destino.endsWith('@g.us') ? destino : destino.replace(/\D/g, '');
         const texto = (dados.texto || '').trim();
 
-        if (!telefone || !texto) {
-          await doc.ref.update({ status: 'erro', erro: 'Telefone ou texto inválido' });
+        if (!numero || !texto) {
+          await doc.ref.update({ status: 'erro', erro: 'Destino ou texto inválido' });
           return;
         }
 
         try {
-          console.log(`📤 Enviando da fila [${filaId}] para ${telefone}...`);
+          console.log(`📤 Enviando da fila para ${numero}...`);
 
           const resp = await fetch(`${EVOLUTION_API_URL}/message/sendText/${encodeURIComponent(EVOLUTION_INSTANCE)}`, {
             method: 'POST',
@@ -242,7 +236,7 @@ function iniciarFilaEnvio() {
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-              number: telefone,
+              number: numero,
               text: texto
             })
           });
@@ -255,17 +249,15 @@ function iniciarFilaEnvio() {
           const retorno = await resp.json();
           const wppId = retorno?.key?.id || filaId;
 
-          // Marca como enviada na fila
           await doc.ref.update({
             status: 'enviada',
             enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
             mensagemId: wppId
           });
 
-          // Grava a mensagem na subcoleção do paciente
           await db
             .collection('conversas')
-            .doc(telefone)
+            .doc(numero)
             .collection('mensagens')
             .doc(wppId)
             .set({
@@ -279,10 +271,9 @@ function iniciarFilaEnvio() {
               status: 'enviada'
             });
 
-          // Atualiza a conversa
           await db
             .collection('conversas')
-            .doc(telefone)
+            .doc(numero)
             .set(
               {
                 ultimaMensagem: texto,
@@ -292,7 +283,7 @@ function iniciarFilaEnvio() {
               { merge: true }
             );
 
-          console.log(`✅ Fila [${filaId}] enviada com sucesso para ${telefone}.`);
+          console.log(`✅ Fila [${filaId}] enviada com sucesso para ${numero}.`);
         } catch (envioErr) {
           console.error(`❌ Falha ao enviar fila [${filaId}]:`, envioErr.message);
           await doc.ref.update({
@@ -303,15 +294,13 @@ function iniciarFilaEnvio() {
         }
       });
     }, (err) => {
-      console.error('❌ Erro no listener da fila_envio:', err.message);
-      // Tenta reconectar após 5 segundos em caso de queda de rede
+      console.error('❌ Erro na fila_envio:', err.message);
       setTimeout(iniciarFilaEnvio, 5000);
     });
 }
 
 iniciarFilaEnvio();
 
-// 6. Subida do servidor
 const PORT = process.env.PORT || 8080;
 app.listen(PORT, () => {
   console.log(`🚀 kad-bot-bridge rodando na porta ${PORT}`);
