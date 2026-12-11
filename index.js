@@ -1,17 +1,11 @@
-/**
- * kad-bot-bridge - Ponte entre Evolution API e Firebase Firestore (KAD Odontologia)
- * Inclui: mensagens do celular físico, suporte a @lid e mensagens de grupos (@g.us).
- */
-
 const express = require('express');
 const admin = require('firebase-admin');
 
-// 1. Inicialização do Firebase Admin
+// 1. Inicialização do Firebase Admin SDK
+let serviceAccount;
 try {
-  let serviceAccount;
   if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-    const raw = process.env.FIREBASE_SERVICE_ACCOUNT.trim();
-    serviceAccount = raw.startsWith('{') ? JSON.parse(raw) : require(raw);
+    serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   } else {
     serviceAccount = require('./serviceAccountKey.json');
   }
@@ -20,51 +14,20 @@ try {
     credential: admin.credential.cert(serviceAccount)
   });
   console.log('✅ Firebase Admin inicializado com sucesso.');
-} catch (err) {
-  console.error('❌ Erro crítico ao inicializar Firebase:', err.message);
+} catch (error) {
+  console.error('❌ Erro crítico ao inicializar Firebase Admin:', error.message);
   process.exit(1);
 }
 
 const db = admin.firestore();
+const app = express();
+app.use(express.json({ limit: '50mb' }));
 
-// 2. Configurações da Evolution API
 const EVOLUTION_API_URL = (process.env.EVOLUTION_API_URL || '').replace(/\/$/, '');
 const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY;
 const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE || 'AtendKAD';
 
-const app = express();
-app.use(express.json({ limit: '10mb' }));
-
-app.get('/', (req, res) => {
-  res.json({ status: 'online', service: 'kad-bot-bridge', instance: EVOLUTION_INSTANCE });
-});
-
-// Helper: Extrai identificador da conversa (telefone de paciente ou ID de grupo @g.us)
-function extrairIdConversa(key) {
-  if (!key) return null;
-  const remote = key.remoteJid || '';
-  const alt = key.remoteJidAlt || '';
-
-  // Ignora apenas status/stories
-  if (remote === 'status@broadcast') return null;
-
-  // Se for grupo, mantém o ID completo do grupo
-  if (remote.endsWith('@g.us')) {
-    return remote;
-  }
-
-  // Conversa individual de paciente (trata @lid)
-  let alvo = remote;
-  if (remote.endsWith('@lid') && alt.endsWith('@s.whatsapp.net')) {
-    alvo = alt;
-  } else if (!remote.endsWith('@s.whatsapp.net') && alt) {
-    alvo = alt;
-  }
-
-  const digitos = alvo.split('@')[0].replace(/\D/g, '');
-  return digitos.length >= 10 ? digitos : null;
-}
-
+// Helpers para extração de dados da mensagem
 function extrairTexto(msg) {
   if (!msg) return '';
   return (
@@ -80,11 +43,58 @@ function extrairTexto(msg) {
 function extrairTipo(msg) {
   if (!msg) return 'texto';
   if (msg.imageMessage) return 'imagem';
+  if (msg.stickerMessage) return 'figurinha';
   if (msg.audioMessage) return 'audio';
   if (msg.documentMessage) return 'documento';
   if (msg.videoMessage) return 'video';
   return 'texto';
 }
+
+function limparTelefone(rawJid) {
+  if (!rawJid) return '';
+  return String(rawJid).split('@')[0].replace(/\D/g, '');
+}
+
+// Busca a mídia decodificada em base64 na Evolution API
+async function obterMidiaBase64(mensagemId) {
+  if (!EVOLUTION_API_URL || !EVOLUTION_API_KEY || !mensagemId) return null;
+  try {
+    const url = `${EVOLUTION_API_URL}/chat/getBase64FromMediaMessage/${encodeURIComponent(EVOLUTION_INSTANCE)}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        apikey: EVOLUTION_API_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        message: {
+          key: {
+            id: mensagemId
+          }
+        },
+        convertToMp4: false
+      })
+    });
+
+    if (!resp.ok) {
+      console.warn(`⚠️ Não foi possível obter base64 da mensagem ${mensagemId} (HTTP ${resp.status})`);
+      return null;
+    }
+
+    const dados = await resp.json();
+    if (dados && dados.base64 && dados.mimetype) {
+      return `data:${dados.mimetype};base64,${dados.base64}`;
+    }
+  } catch (err) {
+    console.error(`❌ Erro ao buscar mídia da mensagem ${mensagemId}:`, err.message);
+  }
+  return null;
+}
+
+// 2. Health check
+app.get('/', (req, res) => {
+  res.send('Ponte kad-bot-bridge (Evolution API <-> Firestore) ativa e operante.');
+});
 
 // 3. Webhook recebido da Evolution API
 app.post('/webhook', async (req, res) => {
@@ -98,19 +108,43 @@ app.post('/webhook', async (req, res) => {
       return;
     }
 
-    const data = body.data || body;
-    const key = data.key;
-    if (!key) return;
+    const data = body.data;
+    if (!data) return;
 
-    const conversaId = extrairIdConversa(key);
+    const key = data.key || {};
+    const message = data.message;
+    if (!message) return;
+
+    const rawRemoteJid = key.remoteJid || '';
+    const isGroup = rawRemoteJid.endsWith('@g.us');
+
+    let conversaId;
+    if (isGroup) {
+      conversaId = rawRemoteJid;
+    } else {
+      let numero = limparTelefone(rawRemoteJid);
+      if (rawRemoteJid.endsWith('@lid') || numero.length > 13) {
+        const alt = limparTelefone(key.remoteJidAlt || data.remoteJidAlt);
+        if (alt && alt.length >= 10 && alt.length <= 13) {
+          numero = alt;
+        }
+      }
+      conversaId = numero;
+    }
+
     if (!conversaId) return;
 
-    const ehGrupo = conversaId.endsWith('@g.us');
-    const msg = data.message;
-    const texto = extrairTexto(msg);
-    const tipo = extrairTipo(msg);
-    const mensagemId = key.id || `${Date.now()}`;
-    const pushName = data.pushName || '';
+    const mensagemId = key.id || `msg_${Date.now()}`;
+    const tipo = extrairTipo(message);
+    const texto = extrairTexto(message);
+
+    // Se for mídia, tenta buscar o base64 para exibir na ferramenta
+    let midiaUrl = null;
+    if (['imagem', 'figurinha', 'audio', 'documento', 'video'].includes(tipo)) {
+      midiaUrl = await obterMidiaBase64(mensagemId);
+    }
+
+    const textoResumo = texto || (tipo === 'texto' ? '' : `[${tipo}]`);
 
     // ========================================================
     // CASO A: Mensagem enviada pelo celular ou pelo próprio bot
@@ -118,31 +152,31 @@ app.post('/webhook', async (req, res) => {
     if (key.fromMe === true) {
       if (!texto && tipo === 'texto') return;
 
-      console.log(`📱 [Saída/Celular] ${conversaId}: "${texto || tipo}"`);
+      console.log(`📱 [Saída/Celular] ${conversaId} (${tipo}): "${textoResumo}"`);
+
+      const payloadMsg = {
+        direcao: 'saida',
+        origem: 'recepcao',
+        tipo,
+        texto: textoResumo,
+        enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
+        status: 'enviada'
+      };
+      if (midiaUrl) payloadMsg.midiaUrl = midiaUrl;
 
       await db
         .collection('conversas')
         .doc(conversaId)
         .collection('mensagens')
         .doc(mensagemId)
-        .set(
-          {
-            direcao: 'saida',
-            origem: 'recepcao',
-            tipo,
-            texto: texto || `[${tipo}]`,
-            enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
-            status: 'enviada'
-          },
-          { merge: true }
-        );
+        .set(payloadMsg, { merge: true });
 
       await db
         .collection('conversas')
         .doc(conversaId)
         .set(
           {
-            ultimaMensagem: texto || `[${tipo}]`,
+            ultimaMensagem: textoResumo,
             ultimaMensagemEm: admin.firestore.FieldValue.serverTimestamp(),
             ultimaDirecao: 'saida'
           },
@@ -153,148 +187,158 @@ app.post('/webhook', async (req, res) => {
     }
 
     // ========================================================
-    // CASO B: Mensagem recebida (paciente ou membro de grupo)
+    // CASO B: Mensagem de entrada (Paciente ou Grupo)
     // ========================================================
-    console.log(`📩 [Entrada] ${conversaId} (${pushName}): "${texto || tipo}"`);
+    const pushName = isGroup
+      ? data.pushName || 'Grupo'
+      : data.pushName || 'Paciente';
+
+    console.log(`📩 [Entrada] ${conversaId} (${tipo}): "${textoResumo}"`);
+
+    const payloadEntrada = {
+      direcao: 'entrada',
+      origem: isGroup ? 'grupo' : 'paciente',
+      tipo,
+      texto: textoResumo,
+      enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
+      status: 'entregue'
+    };
+    if (midiaUrl) payloadEntrada.midiaUrl = midiaUrl;
 
     await db
       .collection('conversas')
       .doc(conversaId)
       .collection('mensagens')
       .doc(mensagemId)
-      .set(
-        {
-          direcao: 'entrada',
-          origem: 'paciente',
-          tipo,
-          texto: texto || `[${tipo}]`,
-          autorNome: pushName || '',
-          enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
-          status: 'entregue'
-        },
-        { merge: true }
-      );
+      .set(payloadEntrada, { merge: true });
 
     const conversaRef = db.collection('conversas').doc(conversaId);
-    const docConversa = await conversaRef.get();
+    const conversaSnap = await conversaRef.get();
 
-    const dadosAtualizacao = {
-      ultimaMensagem: texto || `[${tipo}]`,
-      ultimaMensagemEm: admin.firestore.FieldValue.serverTimestamp(),
-      ultimaDirecao: 'entrada',
-      naoLidas: admin.firestore.FieldValue.increment(1),
-      atualizadoEm: admin.firestore.FieldValue.serverTimestamp()
-    };
-
-    if (!docConversa.exists) {
-      // Grupos ficam sempre em modo humano para o robô não responder no grupo
-      dadosAtualizacao.modo = ehGrupo ? 'humano' : 'robo';
-      dadosAtualizacao.etapa = 'novo';
-      dadosAtualizacao.etiquetas = ehGrupo ? ['Grupo'] : [];
-      dadosAtualizacao.nome = ehGrupo ? 'Grupo WhatsApp' : pushName || conversaId;
-      dadosAtualizacao.criadoEm = admin.firestore.FieldValue.serverTimestamp();
+    if (!conversaSnap.exists) {
+      await conversaRef.set({
+        telefone: conversaId,
+        nome: pushName,
+        etapaFunil: isGroup ? 'Grupo' : 'Primeiro Contato',
+        modo: isGroup ? 'humano' : 'ia',
+        ultimaMensagem: textoResumo,
+        ultimaMensagemEm: admin.firestore.FieldValue.serverTimestamp(),
+        ultimaDirecao: 'entrada',
+        criadoEm: admin.firestore.FieldValue.serverTimestamp(),
+        isGroup: isGroup
+      });
+    } else {
+      const updateData = {
+        ultimaMensagem: textoResumo,
+        ultimaMensagemEm: admin.firestore.FieldValue.serverTimestamp(),
+        ultimaDirecao: 'entrada'
+      };
+      if (isGroup) {
+        updateData.modo = 'humano';
+      }
+      await conversaRef.update(updateData);
     }
-
-    await conversaRef.set(dadosAtualizacao, { merge: true });
-
-  } catch (err) {
-    console.error('❌ Erro no webhook:', err);
+  } catch (error) {
+    console.error('❌ Erro ao processar webhook:', error);
   }
 });
 
-// 4. Escuta da fila de envio do CRM
+// 4. Escuta da fila_envio (Mensagens saindo do CRM para o WhatsApp)
 function iniciarFilaEnvio() {
   console.log('🔄 Escutando fila_envio...');
 
   db.collection('fila_envio')
     .where('status', '==', 'pendente')
-    .onSnapshot((snapshot) => {
-      snapshot.docChanges().forEach(async (change) => {
-        if (change.type !== 'added' && change.type !== 'modified') return;
+    .onSnapshot(snapshot => {
+      snapshot.docChanges().forEach(async change => {
+        if (change.type === 'added') {
+          const doc = change.doc;
+          const dados = doc.data();
+          const docId = doc.id;
 
-        const doc = change.doc;
-        const dados = doc.data();
-        const filaId = doc.id;
+          console.log(`📤 Processando envio ${docId} para ${dados.telefone}...`);
 
-        // Se for grupo (@g.us), preserva o ID; se for telefone, limpa caracteres
-        const destino = (dados.telefone || '').trim();
-        const numero = destino.endsWith('@g.us') ? destino : destino.replace(/\D/g, '');
-        const texto = (dados.texto || '').trim();
+          try {
+            await doc.ref.update({ status: 'processando' });
 
-        if (!numero || !texto) {
-          await doc.ref.update({ status: 'erro', erro: 'Destino ou texto inválido' });
-          return;
-        }
+            if (!EVOLUTION_API_URL || !EVOLUTION_API_KEY) {
+              throw new Error('Variáveis EVOLUTION_API_URL ou EVOLUTION_API_KEY não configuradas no Railway.');
+            }
 
-        try {
-          console.log(`📤 Enviando da fila para ${numero}...`);
+            const rawTel = dados.telefone || '';
+            const isGroup = rawTel.endsWith('@g.us');
+            const destinationNumber = isGroup ? rawTel : rawTel.replace(/\D/g, '');
 
-          const resp = await fetch(`${EVOLUTION_API_URL}/message/sendText/${encodeURIComponent(EVOLUTION_INSTANCE)}`, {
-            method: 'POST',
-            headers: {
-              apikey: EVOLUTION_API_KEY,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              number: numero,
-              text: texto
-            })
-          });
-
-          if (!resp.ok) {
-            const erroJson = await resp.text();
-            throw new Error(`Evolution status ${resp.status}: ${erroJson}`);
-          }
-
-          const retorno = await resp.json();
-          const wppId = retorno?.key?.id || filaId;
-
-          await doc.ref.update({
-            status: 'enviada',
-            enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
-            mensagemId: wppId
-          });
-
-          await db
-            .collection('conversas')
-            .doc(numero)
-            .collection('mensagens')
-            .doc(wppId)
-            .set({
-              direcao: 'saida',
-              origem: 'recepcao',
-              tipo: 'texto',
-              texto,
-              atendenteId: dados.atendenteId || '',
-              autorNome: dados.atendenteNome || '',
-              enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
-              status: 'enviada'
-            });
-
-          await db
-            .collection('conversas')
-            .doc(numero)
-            .set(
+            const response = await fetch(
+              `${EVOLUTION_API_URL}/message/sendText/${encodeURIComponent(EVOLUTION_INSTANCE)}`,
               {
-                ultimaMensagem: texto,
-                ultimaMensagemEm: admin.firestore.FieldValue.serverTimestamp(),
-                ultimaDirecao: 'saida'
-              },
-              { merge: true }
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  apikey: EVOLUTION_API_KEY
+                },
+                body: JSON.stringify({
+                  number: destinationNumber,
+                  text: dados.texto,
+                  linkPreview: false
+                })
+              }
             );
 
-          console.log(`✅ Fila [${filaId}] enviada com sucesso para ${numero}.`);
-        } catch (envioErr) {
-          console.error(`❌ Falha ao enviar fila [${filaId}]:`, envioErr.message);
-          await doc.ref.update({
-            status: 'erro',
-            erro: envioErr.message,
-            tentadoEm: admin.firestore.FieldValue.serverTimestamp()
-          });
+            if (!response.ok) {
+              const errBody = await response.text();
+              throw new Error(`Erro Evolution API (status ${response.status}): ${errBody}`);
+            }
+
+            const resData = await response.json();
+            const evolutionMsgId = resData?.key?.id || `msg_${Date.now()}`;
+
+            await doc.ref.update({
+              status: 'enviado',
+              enviadoEm: admin.firestore.FieldValue.serverTimestamp()
+            });
+
+            // Grava na subcoleção de mensagens da conversa
+            await db
+              .collection('conversas')
+              .doc(dados.telefone)
+              .collection('mensagens')
+              .doc(evolutionMsgId)
+              .set({
+                texto: dados.texto,
+                direcao: 'saida',
+                origem: 'recepcao',
+                tipo: 'texto',
+                enviadaEm: admin.firestore.FieldValue.serverTimestamp(),
+                status: 'enviada'
+              });
+
+            // Atualiza resumo da conversa
+            await db
+              .collection('conversas')
+              .doc(dados.telefone)
+              .set(
+                {
+                  ultimaMensagem: dados.texto,
+                  ultimaMensagemEm: admin.firestore.FieldValue.serverTimestamp(),
+                  ultimaDirecao: 'saida'
+                },
+                { merge: true }
+              );
+
+            console.log(`✅ Mensagem ${docId} enviada com sucesso para ${dados.telefone}`);
+          } catch (err) {
+            console.error(`❌ Falha ao enviar mensagem ${docId}:`, err.message);
+            await doc.ref.update({
+              status: 'erro',
+              erro: err.message,
+              tentativas: admin.firestore.FieldValue.increment(1)
+            });
+          }
         }
       });
-    }, (err) => {
-      console.error('❌ Erro na fila_envio:', err.message);
+    }, error => {
+      console.error('❌ Erro no listener da fila_envio:', error.message);
       setTimeout(iniciarFilaEnvio, 5000);
     });
 }
